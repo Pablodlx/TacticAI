@@ -46,6 +46,10 @@ google-cloud-pubsub>=2.21.1
 redis>=5.0.4
 psycopg2-binary>=2.9.9
 alembic>=1.13.2
+pyjwt>=2.8.0
+passlib[argon2]>=1.7.4
+stripe>=8.0.0
+email-validator>=2.1.0
 
 # Optional: For better ReID (uncomment if needed)
 # torchreid>=0.2.5

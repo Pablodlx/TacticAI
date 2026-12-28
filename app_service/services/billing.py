@@ -108,12 +108,12 @@ class BillingService:
             payload, signature, self.settings.stripe_webhook_secret
         )
 
-        # Idempotencia
+        # Idempotencia: comprobar duplicado antes de procesar, pero registrar el
+        # evento DESPUÉS de procesarlo con éxito para que fallos transitorios
+        # puedan reintentarse por Stripe.
         with self.db_session_factory() as db:
             if db.get(StripeWebhookEvent, event["id"]):
                 return {"status": "duplicate"}
-            db.add(StripeWebhookEvent(stripe_event_id=event["id"], type=event["type"]))
-            db.commit()
 
         etype = event["type"]
         obj = event["data"]["object"]
@@ -126,6 +126,15 @@ class BillingService:
             self._on_subscription_deleted(obj)
         elif etype == "invoice.payment_failed":
             self._on_payment_failed(obj)
+
+        from sqlalchemy.exc import IntegrityError
+        with self.db_session_factory() as db:
+            try:
+                db.add(StripeWebhookEvent(stripe_event_id=event["id"], type=etype))
+                db.commit()
+            except IntegrityError:
+                db.rollback()
+                return {"status": "duplicate"}
 
         return {"status": "processed", "type": etype}
 

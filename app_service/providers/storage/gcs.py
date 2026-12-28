@@ -69,18 +69,21 @@ class GCSStorageProvider(StorageProvider):
             f.uri = uri  # exponer .uri como en el writer local
             yield f
 
-    def generate_upload_signed_url(self, destination_name: str, expiration_seconds: int = 900) -> tuple[str, str]:
+    def _signing_credentials(self):
         # Cloud Run credentials (Compute Engine) have no private key, so we
         # delegate signing to the IAM signBlob API.
         creds, _ = google.auth.default()
         auth_req = google.auth.transport.requests.Request()
         creds.refresh(auth_req)
         signer = iam.Signer(auth_req, creds, creds.service_account_email)
-        signing_creds = _sa.Credentials(
+        return _sa.Credentials(
             signer=signer,
             service_account_email=creds.service_account_email,
             token_uri="https://oauth2.googleapis.com/token",
         )
+
+    def generate_upload_signed_url(self, destination_name: str, expiration_seconds: int = 900) -> tuple[str, str]:
+        signing_creds = self._signing_credentials()
         bucket = self.client.bucket(self.input_bucket)
         blob = bucket.blob(destination_name)
         url = blob.generate_signed_url(
@@ -91,4 +94,16 @@ class GCSStorageProvider(StorageProvider):
             credentials=signing_creds,
         )
         return url, f"gs://{self.input_bucket}/{destination_name}"
+
+    def generate_download_signed_url(self, uri: str, expiration_seconds: int = 300) -> str:
+        bucket_name, blob_name = self._parse_uri(uri)
+        signing_creds = self._signing_credentials()
+        bucket = self.client.bucket(bucket_name)
+        blob = bucket.blob(blob_name)
+        return blob.generate_signed_url(
+            version="v4",
+            expiration=datetime.timedelta(seconds=expiration_seconds),
+            method="GET",
+            credentials=signing_creds,
+        )
 

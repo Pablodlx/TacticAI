@@ -57,7 +57,7 @@ class AISummaryService:
 
         client = anthropic.Anthropic(api_key=self.settings.anthropic_api_key)
         message = client.messages.create(
-            model="claude-sonnet-5",
+            model=self.settings.anthropic_model,
             max_tokens=1024,
             messages=[{
                 "role": "user",

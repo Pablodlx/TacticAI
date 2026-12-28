@@ -7,7 +7,7 @@ Funciona en **modo local** (monolítico con streaming vía WebSocket) o como **a
 [![Python](https://img.shields.io/badge/Python-3.11%2B-blue)](https://www.python.org/)
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.x-red)](https://pytorch.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.110-009688)](https://fastapi.tiangolo.com/)
-[![CI](https://github.com/Pablodlx/TacticEYE2/actions/workflows/ci.yml/badge.svg)](https://github.com/Pablodlx/TacticEYE2/actions)
+[![CI](https://github.com/Pablodlx/TacticAI/actions/workflows/ci.yml/badge.svg)](https://github.com/Pablodlx/TacticAI/actions)
 
 ---
 
