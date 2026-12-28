@@ -44,6 +44,8 @@ from modules.optical_flow_tracker import OpticalFlowTracker, CameraMotionDetecto
 from modules.position_smoother import KalmanFilterPositionSmoother, TrajectoryValidator
 from modules.ball_tracker import BallTracker
 from modules.camera_motion import CameraMotionEstimator, compose_homography_with_motion
+from modules.pitch_filter import SidelinePitchFilter
+from modules.tiled_inference import predict_batch_with_tiling
 
 
 def distance_ball_to_player_feet(ball_center: np.ndarray, player_bbox: np.ndarray) -> float:
@@ -183,6 +185,8 @@ class BatchProcessor:
         auto_imgsz: bool = False,
         enable_gmc: bool = True,
         use_reid_backbone: bool = True,
+        enable_pitch_filter: bool = True,
+        enable_tiling: bool = False,
     ):
         """
         Inicializa el procesador de batches.
@@ -209,6 +213,9 @@ class BatchProcessor:
         self.auto_imgsz = auto_imgsz
         self.enable_gmc = enable_gmc
         self.use_reid_backbone = use_reid_backbone
+        self.enable_pitch_filter = enable_pitch_filter
+        self.enable_tiling = enable_tiling
+        self.pitch_filter: Optional[SidelinePitchFilter] = None
         
         # Cargar modelo YOLO (reutilizar si viene pre-cargado)
         if preloaded_model is not None:
@@ -309,6 +316,7 @@ class BatchProcessor:
 
         # GMC disperso compartido entre tracker, balón y homografía
         self.camera_motion_estimator = CameraMotionEstimator() if self.enable_gmc else None
+        self.pitch_filter = SidelinePitchFilter() if self.enable_pitch_filter else None
         self._last_valid_homography = None
         self._last_valid_is_flipped = False
         
@@ -726,7 +734,15 @@ class BatchProcessor:
         if self.use_half:
             yolo_kwargs["half"] = True
 
-        yolo_results = self.model.predict(frames, **yolo_kwargs)
+        if self.enable_tiling:
+            yolo_results = predict_batch_with_tiling(
+                self.model,
+                frames,
+                yolo_kwargs,
+                nms_iou=self.iou_threshold,
+            )
+        else:
+            yolo_results = self.model.predict(frames, **yolo_kwargs)
 
         # Detector dedicado de balón: pasada adicional a mayor resolución.
         ball_results_by_idx = {}
@@ -798,6 +814,19 @@ class BatchProcessor:
             boxes = np.array(boxes) if boxes else np.empty((0, 4))
             scores = np.array(scores) if scores else np.array([])
             cls_ids = np.array(cls_ids) if cls_ids else np.array([])
+
+            # 1.2. FILTRO ANTI-PÚBLICO / BANQUILLOS (grabación lateral baja/grada)
+            if self.pitch_filter is not None and len(boxes) > 0:
+                try:
+                    boxes, scores, cls_ids = self.pitch_filter.filter_detections(
+                        frame,
+                        boxes,
+                        scores,
+                        cls_ids,
+                        homography=self._last_valid_homography,
+                    )
+                except Exception:
+                    pass
 
             # 1.5. MOVIMIENTO GLOBAL DE CÁMARA (GMC disperso, ~2 ms/frame en CPU)
             cam_affine = None

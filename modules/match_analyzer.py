@@ -44,6 +44,8 @@ class AnalysisConfig:
     auto_imgsz: bool = True
     enable_gmc: bool = True
     use_reid_backbone: bool = True
+    enable_pitch_filter: bool = True
+    enable_tiling: bool = False
     # Detector dedicado de balón (entrenado con scripts/train_ball_detector.py).
     # Si el archivo existe, se usa como fuente adicional de candidatos de balón
     # a mayor resolución. None o inexistente → solo el modelo principal.
@@ -176,6 +178,8 @@ def run_match_analysis(
                 auto_imgsz=config.auto_imgsz,
                 enable_gmc=config.enable_gmc,
                 use_reid_backbone=config.use_reid_backbone,
+                enable_pitch_filter=config.enable_pitch_filter,
+                enable_tiling=config.enable_tiling,
                 ball_model_path=config.ball_model_path,
                 ball_imgsz=config.ball_imgsz,
                 ball_frame_stride=config.ball_frame_stride,

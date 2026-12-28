@@ -39,9 +39,11 @@ def main():
         lr0=0.001,
         warmup_epochs=1.0,
         cos_lr=True,
-        scale=0.3,
-        degrees=2.0,
-        translate=0.08,
+        scale=0.35,
+        degrees=8.0,         # Soporta iPad/cámaras laterales inclinadas
+        translate=0.10,
+        shear=3.0,           # Variación de ángulo lateral oblicuo
+        perspective=0.0006,  # Simula cambios de altura de cámara (grada alta vs baja)
         mosaic=1.0,
         close_mosaic=15,
         fliplr=0.0,          # NO voltear: rompería la semántica top/bottom
