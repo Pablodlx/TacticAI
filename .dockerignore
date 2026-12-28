@@ -27,6 +27,16 @@ weights/field_kp_merged_fast/*.png
 weights/field_kp_merged_fast/*.jpg
 weights/field_kp_merged_fast/*.csv
 
+# Datasets de entrenamiento y artefactos locales
+datasets/
+runs/
+runtime_data/
+Football Field.yolov11/
+football field.v1-roboflow-instant-1--eval-.yolov11/
+keypoints-propio.v1i.yolov11/
+Veo highlights Partido - AFICIONADO A/
+pruebatrackequipo.py
+
 # Tests y docs
 tests/
 *.md

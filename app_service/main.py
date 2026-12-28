@@ -25,7 +25,14 @@ from app_service.services.jobs import JobService
 
 def create_app() -> FastAPI:
     settings = get_settings()
-    app = FastAPI(title="TacticEYE API")
+    if (
+        settings.app_env.lower() not in ("local", "test", "testing", "dev", "development")
+        and settings.jwt_secret == "dev-secret-change-me"
+    ):
+        raise RuntimeError(
+            "JWT_SECRET inseguro en entorno no local: configura la variable de entorno JWT_SECRET."
+        )
+    app = FastAPI(title="TacticAI API")
 
     app.add_middleware(
         CORSMiddleware,

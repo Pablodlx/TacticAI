@@ -24,6 +24,7 @@ class Settings(BaseSettings):
 
     database_url: str = Field(default="sqlite:///./runtime_data/jobs.db", alias="DATABASE_URL")
     anthropic_api_key: str = Field(default="", alias="ANTHROPIC_API_KEY")
+    anthropic_model: str = Field(default="claude-sonnet-4-6", alias="ANTHROPIC_MODEL")
 
     # Auth
     jwt_secret: str = Field(default="dev-secret-change-me", alias="JWT_SECRET")

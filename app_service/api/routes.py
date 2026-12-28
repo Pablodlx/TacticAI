@@ -17,7 +17,7 @@ def health_post():
 
 def _get_owned_job(service, job_id: str, user: User):
     job = service.get_job(job_id)
-    if not job or (job.user_id is not None and job.user_id != user.id):
+    if not job or job.user_id != user.id:
         raise HTTPException(status_code=404, detail="job not found")
     return job
 
@@ -59,8 +59,18 @@ def create_job(
     if not input_uri:
         raise HTTPException(status_code=400, detail="input_uri required")
 
-    # Cuota: la duración se sondeó en el upload; verificar saldo antes de crear
-    duration = payload.get("duration_seconds") or service.probe_duration(input_uri) or 0.0
+    # Cuota: sondear siempre en servidor para evitar bypass por el cliente;
+    # solo se acepta duration_seconds del payload si no se pudo sondear.
+    probed = service.probe_duration(input_uri)
+    if probed is not None:
+        duration = probed
+    else:
+        raw_duration = payload.get("duration_seconds")
+        try:
+            duration = max(0.0, float(raw_duration)) if raw_duration is not None else 0.0
+        except (TypeError, ValueError):
+            duration = 0.0
+
     if service.quota_service is not None:
         remaining = service.quota_service.remaining_seconds(user.id)
         if duration > remaining:

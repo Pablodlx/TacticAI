@@ -1,6 +1,8 @@
 import json
 import os
+import re
 import shutil
+import subprocess
 import tempfile
 import threading
 import traceback
@@ -12,6 +14,46 @@ from app_service.providers.database.base import Job
 from app_service.providers.queue.base import QueueProvider
 from app_service.providers.queue.sync import SyncQueueProvider
 from app_service.providers.storage.base import StorageProvider
+
+_SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def _sanitize_filename(filename: str | None) -> str:
+    """Elimina rutas, separadores y caracteres peligrosos para evitar path traversal."""
+    raw = (filename or "video.mp4").replace("\\", "/")
+    base = os.path.basename(raw).strip()
+    cleaned = _SAFE_FILENAME_RE.sub("_", base).lstrip(".")
+    return cleaned or "video.mp4"
+
+
+def _probe_duration_ffprobe(target: str) -> float | None:
+    """Sondea la duración vía ffprobe (solo cabeceras, sin OpenCV ni descarga completa en HTTP)."""
+    if not shutil.which("ffprobe"):
+        return None
+    try:
+        proc = subprocess.run(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                target,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            val = float(proc.stdout.strip())
+            if val > 0:
+                return val
+    except Exception:
+        return None
+    return None
 
 
 def _summary_to_partial(summary: dict, batch_idx: int) -> dict:
@@ -52,7 +94,7 @@ class JobService:
         os.makedirs(self.local_workspace, exist_ok=True)
 
     def upload_input(self, filename: str, content: bytes) -> str:
-        safe = filename.replace("/", "_")
+        safe = _sanitize_filename(filename)
         name = f"inputs/{uuid.uuid4()}_{safe}"
         return self.storage.upload_bytes(content, name)
 
@@ -63,7 +105,7 @@ class JobService:
         (como hacía antes) duplica el archivo completo en memoria del proceso
         Python — con un vídeo de partido de 6GB eso agota la RAM disponible.
         """
-        safe = filename.replace("/", "_")
+        safe = _sanitize_filename(filename)
         name = f"inputs/{uuid.uuid4()}_{safe}"
         with self.storage.open_writer(name) as writer:
             while True:
@@ -75,7 +117,7 @@ class JobService:
         return uri
 
     def get_upload_url(self, filename: str) -> tuple[str, str]:
-        safe = filename.replace("/", "_")
+        safe = _sanitize_filename(filename)
         name = f"inputs/{uuid.uuid4()}_{safe}"
         return self.storage.generate_upload_signed_url(name)
 
@@ -130,12 +172,31 @@ class JobService:
         try:
             if input_uri.startswith("file://"):
                 path = input_uri.replace("file://", "", 1)
+                dur = _probe_duration_ffprobe(path)
+                if dur is not None:
+                    return dur
             else:
-                import tempfile
+                # En almacenamiento cloud (GCS), intentar sondeo por URL firmada
+                # vía ffprobe (solo lee cabeceras por HTTP range, sin descargar GBs).
+                try:
+                    signed_url = self.storage.generate_download_signed_url(input_uri)
+                except NotImplementedError:
+                    signed_url = None
+                except Exception:
+                    signed_url = None
+                if signed_url:
+                    dur = _probe_duration_ffprobe(signed_url)
+                    if dur is not None:
+                        return dur
+
                 fd, tmp_path = tempfile.mkstemp(suffix=".mp4", dir=self.local_workspace)
                 os.close(fd)
                 self.storage.download_to_path(input_uri, tmp_path)
                 path = tmp_path
+                dur = _probe_duration_ffprobe(path)
+                if dur is not None:
+                    return dur
+
             import cv2
             cap = cv2.VideoCapture(path)
             try:
@@ -242,4 +303,6 @@ class JobService:
                     self.quota_service.refund(job_id)
                 except Exception:
                     traceback.print_exc()
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
 
