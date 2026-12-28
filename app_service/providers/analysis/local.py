@@ -48,6 +48,8 @@ class LocalPipelineRunner(AnalysisRunner):
             conf_threshold=self.settings.conf_threshold,
             device=device,
             imgsz=imgsz,
+            auto_imgsz=getattr(self.settings, "auto_imgsz", device == "cuda"),
+            enable_gmc=getattr(self.settings, "enable_gmc", True),
             enable_spatial_tracking=True,
             enable_heatmaps=True,
             on_batch_complete=on_batch_complete,

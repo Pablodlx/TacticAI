@@ -142,7 +142,14 @@ def estimate_homography(
         confidence=0.99
     )
     
-    if H is None:
+    if H is None or not np.isfinite(H).all() or abs(H[2, 2]) < 1e-12:
+        return None
+
+    H = H / H[2, 2]
+    try:
+        if np.linalg.cond(H) > 1e8:
+            return None
+    except np.linalg.LinAlgError:
         return None
     
     # Verificar calidad: al menos 50% de inliers
@@ -327,23 +334,39 @@ def estimate_homography_with_flip_resolution(
         use_flip = flip_count > len(orientation_votes) / 2
     
     # ========================================================================
-    # PASO 2: ESTIMAR HOMOGRAFÍA CON ORIENTACIÓN CORRECTA
+    # PASO 2: ESTIMAR HOMOGRAFÍA CON ORIENTACIÓN CORRECTA (Y FALLBACK MULTI-ÁNGULO)
     # ========================================================================
-    field_points_to_use = flip_field_points(field_points) if use_flip else field_points
-    
-    # Intentar estimar con todos los keypoints
-    H = estimate_homography(frame_keypoints, field_points_to_use, min_points, conf_threshold)
-    
-    # Si falla, intentar SOLO con keypoints inequívocos (línea central)
-    if H is None:
-        unambiguous_kps = [kp for kp in frame_keypoints 
-                          if kp['cls_name'] in UNAMBIGUOUS_KEYPOINTS 
-                          and kp.get('conf', 1.0) >= conf_threshold]
-        
-        if len(unambiguous_kps) >= min_points:
-            H = estimate_homography(unambiguous_kps, field_points_to_use, min_points, conf_threshold)
-    
-    return H, use_flip
+    flipped_points = flip_field_points(field_points)
+    field_points_primary = flipped_points if use_flip else field_points
+    field_points_alt = field_points if use_flip else flipped_points
+
+    def _try_estimate(pts_map):
+        H_cand = estimate_homography(frame_keypoints, pts_map, min_points, conf_threshold)
+        if H_cand is None:
+            unambiguous_kps = [
+                kp for kp in frame_keypoints
+                if kp['cls_name'] in UNAMBIGUOUS_KEYPOINTS
+                and kp.get('conf', 1.0) >= conf_threshold
+            ]
+            if len(unambiguous_kps) >= min_points:
+                H_cand = estimate_homography(unambiguous_kps, pts_map, min_points, conf_threshold)
+        return H_cand
+
+    H_primary = _try_estimate(field_points_primary)
+
+    # En ángulos no laterales (p. ej. detrás de portería o plano muy oblicuo de iPad)
+    # los votos X en píxeles pueden estar vacíos o invertir la orientación: evaluar ambas.
+    if len(orientation_votes) == 0 or H_primary is None:
+        H_alt = _try_estimate(field_points_alt)
+        if H_primary is None and H_alt is not None:
+            return H_alt, (not use_flip)
+        if H_primary is not None and H_alt is not None:
+            err_primary = homography_geom_error(H_primary, frame_keypoints, field_points_primary, conf_threshold)
+            err_alt = homography_geom_error(H_alt, frame_keypoints, field_points_alt, conf_threshold)
+            if err_alt < err_primary:
+                return H_alt, (not use_flip)
+
+    return H_primary, use_flip
 
 
 # ============================================================================
@@ -502,8 +525,10 @@ def project_points(H: np.ndarray, points: np.ndarray) -> np.ndarray:
     # Aplicar homografía
     projected_h = (H @ points_h.T).T
     
-    # Normalizar (dividir por tercera coordenada)
-    projected = projected_h[:, :2] / projected_h[:, 2:3]
+    # Normalizar (dividir por tercera coordenada evitando división por ~0)
+    w = projected_h[:, 2:3]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        projected = np.where(np.abs(w) < 1e-6, np.nan, projected_h[:, :2] / w)
     
     return projected
 

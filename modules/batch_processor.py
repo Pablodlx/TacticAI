@@ -43,6 +43,21 @@ from modules.field_heatmap_system import (
 from modules.optical_flow_tracker import OpticalFlowTracker, CameraMotionDetector
 from modules.position_smoother import KalmanFilterPositionSmoother, TrajectoryValidator
 from modules.ball_tracker import BallTracker
+from modules.camera_motion import CameraMotionEstimator, compose_homography_with_motion
+
+
+def distance_ball_to_player_feet(ball_center: np.ndarray, player_bbox: np.ndarray) -> float:
+    """Distancia euclidiana del balón a la zona inferior (60% bajo: piernas/botas) del bbox.
+
+    A diferencia de medir al centro del cuerpo, funciona tanto en planos cercanos
+    de iPad (donde los pies están muy lejos del torso) como en planos abiertos de Veo.
+    """
+    bx, by = float(ball_center[0]), float(ball_center[1])
+    x1, y1, x2, y2 = float(player_bbox[0]), float(player_bbox[1]), float(player_bbox[2]), float(player_bbox[3])
+    h = max(1.0, y2 - y1)
+    x_clamped = float(np.clip(bx, x1, x2))
+    y_clamped = float(np.clip(by, y1 + 0.4 * h, y2))
+    return float(np.hypot(bx - x_clamped, by - y_clamped))
 
 # Jerarquía de prioridad de keypoints (mayor = más fiable)
 # Basada en las 15 clases del modelo field_kp_merged_fast
@@ -159,9 +174,15 @@ class BatchProcessor:
         zone_ny: int = 4,
         enable_heatmaps: bool = True,
         heatmap_resolution: Tuple[int, int] = (50, 34),
-        # Optimización: Optical Flow deshabilidado por defecto (toma 390ms/frame)
+        # Optimización: Optical Flow denso deshabilitado por defecto (toma 390ms/frame)
         enable_optical_flow: bool = False,
         attack_direction_manager: Optional[Any] = None,
+        # Fase 1 y 2: robustez multi-cámara, ByteTrack, FP16 y GMC disperso (~2ms/frame)
+        low_conf_threshold: float = 0.15,
+        use_half: Optional[bool] = None,
+        auto_imgsz: bool = False,
+        enable_gmc: bool = True,
+        use_reid_backbone: bool = True,
     ):
         """
         Inicializa el procesador de batches.
@@ -177,9 +198,17 @@ class BatchProcessor:
         
         self.device = device
         self.conf_threshold = conf_threshold
+        self.low_conf_threshold = min(low_conf_threshold, conf_threshold)
         self.ball_conf_threshold = min(ball_conf_threshold, conf_threshold)
         self.iou_threshold = iou_threshold
         self.imgsz = imgsz
+        if use_half is None:
+            self.use_half = str(device).startswith("cuda") and torch.cuda.is_available()
+        else:
+            self.use_half = bool(use_half)
+        self.auto_imgsz = auto_imgsz
+        self.enable_gmc = enable_gmc
+        self.use_reid_backbone = use_reid_backbone
         
         # Cargar modelo YOLO (reutilizar si viene pre-cargado)
         if preloaded_model is not None:
@@ -220,7 +249,7 @@ class BatchProcessor:
         
         # Parámetros de calibración espacial
         self.enable_spatial_tracking = enable_spatial_tracking
-        self.enable_optical_flow = enable_optical_flow  # NEW: Optical flow optimization flag
+        self.enable_optical_flow = enable_optical_flow
         self.spatial_params = {
             'zone_partition_type': zone_partition_type,
             'zone_nx': zone_nx,
@@ -235,15 +264,20 @@ class BatchProcessor:
         self.possession_tracker: Optional[PossessionTrackerV2] = None
         
         # Módulos de calibración espacial
-        self.field_calibrator: Optional[FieldCalibrator] = None
+        self.field_calibrator: Optional[FieldCalibratorKeypoints] = None
         self.spatial_tracker: Optional[SpatialPossessionTracker] = None
 
-        # Módulos de optical flow y smoothing (NEW)
+        # Módulos de optical flow y smoothing
         self.optical_flow_tracker: Optional['OpticalFlowTracker'] = None
         self.position_smoother: Optional['KalmanFilterPositionSmoother'] = None
         self.trajectory_validator: Optional['TrajectoryValidator'] = None
 
-        # Filtro robusto de balón (NEW)
+        # GMC disperso y homografía propagada entre frames
+        self.camera_motion_estimator: Optional[CameraMotionEstimator] = None
+        self._last_valid_homography: Optional[np.ndarray] = None
+        self._last_valid_is_flipped: bool = False
+
+        # Filtro robusto de balón
         self.ball_tracker: Optional['BallTracker'] = None
 
         # Sistema de alertas tácticas
@@ -263,16 +297,25 @@ class BatchProcessor:
             match_state: Estado del partido (puede contener estado previo)
         """
         
-        # 1. Tracker ReID
-        self.tracker = ReIDTracker(**self.tracker_params)
+        # 1. Tracker BoT-SORT / ByteTrack + ReID (GMC se calcula una sola vez en BatchProcessor)
+        self.tracker = ReIDTracker(
+            **self.tracker_params,
+            fps=match_state.fps or 30.0,
+            high_conf_thresh=self.conf_threshold,
+            low_conf_thresh=self.low_conf_threshold,
+            use_reid_backbone=self.use_reid_backbone,
+            use_gmc=False,
+        )
+
+        # GMC disperso compartido entre tracker, balón y homografía
+        self.camera_motion_estimator = CameraMotionEstimator() if self.enable_gmc else None
+        self._last_valid_homography = None
+        self._last_valid_is_flipped = False
         
         # Restaurar estado del tracker si existe
         if match_state.tracker_state.next_id > 0:
-            self.tracker.next_id = match_state.tracker_state.next_id
-            # Restaurar tracks activos (simplificado)
-            # En producción: restaurar features, bboxes, etc.
+            self.tracker.next_track_id = match_state.tracker_state.next_id
             for track_id, track_data in match_state.tracker_state.active_tracks.items():
-                # Placeholder: aquí restaurarías el estado completo del track
                 pass
         
         # 2. Team Classifier
@@ -280,18 +323,21 @@ class BatchProcessor:
         
         # Restaurar estado del classifier
         if match_state.team_classifier_state.is_trained:
-            # Restaurar asignaciones de equipos
             for player_id, team_id in match_state.team_classifier_state.player_team_map.items():
-                self.team_classifier.team_assignments[int(player_id)] = team_id
+                self.team_classifier.track_team[int(player_id)] = team_id
             
-            # Restaurar colores de equipos (si existen)
             if match_state.team_classifier_state.team_colors:
-                # Aquí restaurarías el modelo KMeans si lo guardaste
-                pass
+                ordered_ids = sorted(match_state.team_classifier_state.team_colors.keys())
+                self.team_classifier.cluster_centers = np.array(
+                    [match_state.team_classifier_state.team_colors[k] for k in ordered_ids],
+                    dtype=np.float32,
+                )
+                self.team_classifier.cluster_to_team = {i: int(k) for i, k in enumerate(ordered_ids)}
+                self.team_classifier.kmeans_initialized = True
         
         # 2.5. Filtro robusto de balón
         self.ball_tracker = BallTracker(min_confidence=self.ball_conf_threshold)
-        print(f"✓ Ball Tracker inicializado (conf balón ≥ {self.ball_conf_threshold:.2f}, gating + Kalman)")
+        print(f"✓ Ball Tracker inicializado (conf balón ≥ {self.ball_conf_threshold:.2f}, gating + Kalman + GMC)")
 
         # 3. Possession Tracker
         # PossessionTrackerV2 solo necesita fps, que se pasa al llamar a update()
@@ -661,41 +707,51 @@ class BatchProcessor:
         best_homography_num_kp = 0  # Número de keypoints de la mejor homografía
         best_frame_keypoints = None  # Keypoints del frame con mejor homografía
         
-        # Inferencia YOLO por batch (más rápida que frame a frame en GPU).
-        # Se infiere con el umbral del balón (más bajo) y luego se filtra por
-        # clase: el resto de clases mantienen conf_threshold.
-        yolo_results = self.model.predict(
-            frames,
-            conf=self.ball_conf_threshold,
-            iou=self.iou_threshold,
-            imgsz=self.imgsz,
-            verbose=False,
-            device=self.device
-        )
+        # Inferencia YOLO por batch (FP16 y resolución adaptativa en GPU si está activo).
+        # Se infiere con min(ball_conf, low_conf) para alimentar ByteTrack (etapa 2)
+        # y el BallTracker con detecciones débiles.
+        effective_imgsz = self.imgsz
+        if self.auto_imgsz and self.use_half and frames:
+            h_f, w_f = frames[0].shape[:2]
+            if max(h_f, w_f) >= 1280:
+                effective_imgsz = max(self.imgsz, 960)
+
+        yolo_kwargs = {
+            "conf": min(self.ball_conf_threshold, self.low_conf_threshold),
+            "iou": self.iou_threshold,
+            "imgsz": effective_imgsz,
+            "verbose": False,
+            "device": self.device,
+        }
+        if self.use_half:
+            yolo_kwargs["half"] = True
+
+        yolo_results = self.model.predict(frames, **yolo_kwargs)
 
         # Detector dedicado de balón: pasada adicional a mayor resolución.
-        # El balón mide ~8px a imgsz=640; a 1280 es detectable de forma fiable.
-        # Para no frenar el pipeline: FP16 y solo 1 de cada ball_frame_stride
-        # frames (el BallTracker interpola los intermedios).
         ball_results_by_idx = {}
         if self.ball_model is not None:
             ball_frame_indices = list(range(0, len(frames), self.ball_frame_stride))
             try:
+                ball_kwargs = {
+                    "conf": self.ball_conf_threshold,
+                    "iou": self.iou_threshold,
+                    "imgsz": self.ball_imgsz,
+                    "verbose": False,
+                    "device": self.device,
+                }
+                if self.use_half:
+                    ball_kwargs["half"] = True
                 subset_results = self.ball_model.predict(
                     [frames[j] for j in ball_frame_indices],
-                    conf=self.ball_conf_threshold,
-                    iou=self.iou_threshold,
-                    imgsz=self.ball_imgsz,
-                    half=True,
-                    verbose=False,
-                    device=self.device
+                    **ball_kwargs,
                 )
                 ball_results_by_idx = dict(zip(ball_frame_indices, subset_results))
             except Exception as e:
                 print(f"⚠ Error en detector de balón (se continúa sin él): {e}")
                 ball_results_by_idx = {}
 
-        keypoint_detection_interval = 6  # Menos frecuencia para reducir coste de inferencia de keypoints
+        keypoint_detection_interval = 6  # Menos frecuencia; GMC propaga H en los intermedios
 
         # Procesar cada frame del chunk
         current_keypoints = None
@@ -707,8 +763,9 @@ class BatchProcessor:
             # 1. DETECCIÓN YOLO
             results = yolo_results[i]
             
-            # Parsear detecciones (umbral por clase: balón más permisivo,
-            # sus falsos positivos los filtra el BallTracker)
+            # Parsear detecciones:
+            # - balón >= ball_conf_threshold → ball_candidates; >= conf_threshold → boxes
+            # - player/referee/goalkeeper >= low_conf_threshold → boxes (ByteTrack etapa 2)
             boxes = []
             scores = []
             cls_ids = []
@@ -721,19 +778,17 @@ class BatchProcessor:
 
                 for box, score, cls_id in zip(boxes_data, scores_data, cls_data):
                     if cls_id == 1:  # ball
-                        ball_candidates.append((box, float(score)))
-                        # Al tracker ReID solo pasan balones con confianza plena
+                        if score >= self.ball_conf_threshold:
+                            ball_candidates.append((box, float(score)))
                         if score < self.conf_threshold:
                             continue
-                    elif score < self.conf_threshold:
+                    elif score < self.low_conf_threshold:
                         continue
                     boxes.append(box)
                     scores.append(score)
                     cls_ids.append(cls_id)
 
             # Candidatos del detector dedicado de balón (clase única: ball).
-            # Se suman a los del modelo principal; el BallTracker fusiona
-            # hipótesis duplicadas y elige la trayectoria más consistente.
             bres = ball_results_by_idx.get(i)
             if bres is not None and bres.boxes is not None and len(bres.boxes) > 0:
                 for bbox, bconf in zip(bres.boxes.xyxy.cpu().numpy(),
@@ -743,9 +798,35 @@ class BatchProcessor:
             boxes = np.array(boxes) if boxes else np.empty((0, 4))
             scores = np.array(scores) if scores else np.array([])
             cls_ids = np.array(cls_ids) if cls_ids else np.array([])
+
+            # 1.5. MOVIMIENTO GLOBAL DE CÁMARA (GMC disperso, ~2 ms/frame en CPU)
+            cam_affine = None
+            is_cut = False
+            cam_shift = 0.0
+            if self.camera_motion_estimator is not None:
+                try:
+                    cam_motion = self.camera_motion_estimator.estimate(
+                        frame,
+                        exclude_bboxes=boxes if len(boxes) > 0 else None,
+                    )
+                    cam_affine = cam_motion.affine_2x3 if cam_motion.valid else None
+                    is_cut = bool(cam_motion.is_scene_cut)
+                    cam_shift = float(cam_motion.translation_px)
+                except Exception:
+                    cam_affine = None
+                    is_cut = False
+                    cam_shift = 0.0
             
-            # 2. TRACKING ReID
-            tracked_tuples = self.tracker.update(frame, boxes, scores, cls_ids)
+            # 2. TRACKING BoT-SORT / ByteTrack + ReID
+            tracked_tuples = self.tracker.update(
+                frame,
+                boxes,
+                scores,
+                cls_ids,
+                camera_affine=cam_affine,
+                frame_idx=frame_idx,
+                is_scene_cut=is_cut,
+            )
             
             # Convertir tuplas (track_id, bbox, class_id) a diccionarios
             class_names = {0: 'player', 1: 'ball', 2: 'referee', 3: 'goalkeeper'}
@@ -759,10 +840,8 @@ class BatchProcessor:
                 })
             
             # 3. CLASIFICACIÓN DE EQUIPOS
-            # TeamClassifierV2 maneja entrenamiento y clasificación automáticamente
             for obj in tracked_objects:
                 if obj['class_name'] in ('player', 'goalkeeper'):
-                    # add_detection extrae features, entrena KMeans si es necesario, y clasifica
                     bbox_tuple = tuple(map(int, obj['bbox']))
                     self.team_classifier.add_detection(
                         track_id=obj['track_id'],
@@ -770,16 +849,53 @@ class BatchProcessor:
                         image=frame,
                         class_id=obj['class_id']
                     )
-                    # Obtener equipo asignado
                     obj['team_id'] = self.team_classifier.get_team(obj['track_id'])
                 else:
-                    # Referee o ball
                     obj['team_id'] = -1
             
-            # 3.5. DETECCIÓN DE KEYPOINTS (antes de visualización)
-            if self.use_keypoints and self.keypoints_detector is not None and frame_idx % keypoint_detection_interval == 0:
+            # 3.5. PROPAGACIÓN GMC DE CALIBRACIÓN Y DETECCIÓN ADAPTATIVA DE KEYPOINTS
+            if is_cut:
+                self._last_valid_homography = None
+                best_homography_batch = None
+                current_keypoints = None
+            elif cam_affine is not None:
+                if self._last_valid_homography is not None:
+                    self._last_valid_homography = compose_homography_with_motion(
+                        self._last_valid_homography, cam_affine
+                    )
+                if best_homography_batch is not None:
+                    best_homography_batch = compose_homography_with_motion(
+                        best_homography_batch, cam_affine
+                    )
+
+            if self.field_calibrator_keypoints is not None:
+                try:
+                    affine_for_cal = (
+                        cam_affine
+                        if cam_affine is not None
+                        else np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float64)
+                    )
+                    if is_cut or cam_affine is not None:
+                        self.field_calibrator_keypoints.apply_camera_motion(
+                            affine_for_cal,
+                            is_scene_cut=is_cut,
+                            frame_shape=frame.shape[:2],
+                            translation_px=cam_shift,
+                        )
+                except Exception:
+                    pass
+
+            should_detect_kp = (
+                (frame_idx % keypoint_detection_interval == 0)
+                or is_cut
+                or (cam_shift > 15.0)
+                or (self._last_valid_homography is None and frame_idx % 2 == 0)
+            )
+            detected_kp_this_frame = False
+            if self.use_keypoints and self.keypoints_detector is not None and should_detect_kp:
                 try:
                     current_keypoints = self.keypoints_detector.detect_keypoints(frame)
+                    detected_kp_this_frame = bool(current_keypoints)
                     # Diagnóstico periódico del filtro de línea blanca
                     if frame_idx > 0 and frame_idx % 900 == 0:
                         s = self.keypoints_detector.white_line_stats
@@ -799,52 +915,55 @@ class BatchProcessor:
                 annotated_frame = self._create_annotated_frame(frame.copy(), tracked_objects, frame_idx, current_keypoints)
                 send_visualization(annotated_frame, frame_idx)
             
-            # 4. DETECCIÓN DE POSESIÓN
+            # 4. DETECCIÓN DE POSESIÓN (normalizada por escala / distancia a pies)
             ball_owner_team = -1
             ball_owner_id = -1
             ball_bbox = None
-            # Posiciones de campo proyectadas de TODOS los jugadores este frame
-            # (se rellena en el bloque espacial; habilita métricas físicas)
             frame_field_positions = {}
 
-            # Encontrar el balón: filtro robusto (validación geométrica,
-            # gating temporal con Kalman y predicción en oclusiones cortas)
             if self.ball_tracker is not None:
-                ball_result = self.ball_tracker.update(ball_candidates, frame_idx)
+                ball_result = self.ball_tracker.update(
+                    ball_candidates,
+                    frame_idx,
+                    frame_shape=frame.shape[:2],
+                    camera_affine=cam_affine,
+                    is_scene_cut=is_cut,
+                )
                 if ball_result is not None:
                     ball_bbox = ball_result[0]
 
-            # Fallback: track de balón del ReID tracker (comportamiento previo)
+            # Fallback: track de balón del ReID tracker
             if ball_bbox is None:
                 for obj in tracked_objects:
                     if obj['class_name'] == 'ball':
                         ball_bbox = obj['bbox']
                         break
             
-            # Encontrar el jugador más cercano al balón
+            # Encontrar el jugador cuyos pies estén más cerca del balón (invariante a zoom/resolución)
             if ball_bbox is not None:
                 ball_center = np.array([
                     (ball_bbox[0] + ball_bbox[2]) / 2,
                     (ball_bbox[1] + ball_bbox[3]) / 2
                 ])
                 
-                min_dist = float('inf')
+                best_norm_dist = float('inf')
+                best_dist = float('inf')
+                best_player_h = 0.0
                 closest_player = None
                 
                 for obj in tracked_objects:
                     if obj['class_name'] == 'player':
-                        player_center = np.array([
-                            (obj['bbox'][0] + obj['bbox'][2]) / 2,
-                            (obj['bbox'][1] + obj['bbox'][3]) / 2
-                        ])
-                        
-                        dist = np.linalg.norm(ball_center - player_center)
-                        
-                        if dist < min_dist:
-                            min_dist = dist
+                        bbox = obj['bbox']
+                        player_h = max(15.0, float(bbox[3] - bbox[1]))
+                        dist = distance_ball_to_player_feet(ball_center, bbox)
+                        norm_dist = dist / player_h
+                        if norm_dist < best_norm_dist:
+                            best_norm_dist = norm_dist
+                            best_dist = dist
+                            best_player_h = player_h
                             closest_player = obj
                 
-                if closest_player and min_dist < 60:  # 60 píxeles de distancia máxima
+                if closest_player and best_dist <= max(20.0, 0.65 * best_player_h):
                     ball_owner_team = closest_player.get('team_id', -1)
                     ball_owner_id = closest_player['track_id']
             
@@ -862,15 +981,10 @@ class BatchProcessor:
             # 4.5. TRACKING ESPACIAL (si está habilitado)
             spatial_info = {}
             if self.enable_spatial_tracking and self.spatial_tracker is not None:
-                # Calibrar menos frecuentemente
-                # Calibración con keypoints acumulativos
-                # Usar keypoints ya detectados si existen
-                if self.use_keypoints and self.keypoints_detector is not None and current_keypoints is not None:
+                if self.use_keypoints and self.keypoints_detector is not None and detected_kp_this_frame:
                     try:
-                        # Siempre intentar acumular keypoints (aunque sean 0)
                         success = self.field_calibrator_keypoints.estimate_homography(current_keypoints)
                         
-                        # Log solo cada 30 frames Y solo si hay calibración exitosa
                         if frame_idx % 30 == 0 and success:
                             num_detected = len(current_keypoints)
                             num_accumulated = len(self.field_calibrator_keypoints.accumulated_keypoints)
@@ -883,39 +997,57 @@ class BatchProcessor:
                         if frame_idx % 60 == 0:
                             print(f"[Calibración] ✗ Frame {frame_idx}: {e}")
                 
-                # Acumular posiciones en píxeles durante el batch (proyección al final)
-                if self.heatmap_accumulator is not None and current_keypoints:
+                # Acumular posiciones proyectadas usando H actual (detectada o propagada por GMC)
+                if self.heatmap_accumulator is not None and (detected_kp_this_frame or self._last_valid_homography is not None):
                     try:
                         H = None
-                        is_flipped = best_homography_is_flipped
-                        # Convertir formato de keypoints al esperado por el sistema
-                        frame_keypoints = [
-                            {"cls_name": name, "xy": coords, "conf": 0.9}
-                            for name, coords in current_keypoints.items()
-                        ]
-                        
-                        # Estimar homografía con resolución de flip (guardar mejor del batch)
-                        H, is_flipped = estimate_homography_with_flip_resolution(
-                            frame_keypoints,
-                            FIELD_POINTS,
-                            min_points=3,
-                            conf_threshold=0.3
-                        )
-                        
-                        # Guardar mejor homografía del batch (la que tenga más keypoints)
-                        if H is not None:
-                            num_keypoints_current = len(frame_keypoints)
-                            if best_homography_batch is None:
-                                best_homography_batch = H
-                                best_homography_is_flipped = is_flipped
-                                best_homography_num_kp = num_keypoints_current
-                                best_frame_keypoints = frame_keypoints  # Guardar keypoints también
-                            elif num_keypoints_current > best_homography_num_kp:
-                                # Actualizar si esta homografía tiene más keypoints (más confiable)
-                                best_homography_batch = H
-                                best_homography_is_flipped = is_flipped
-                                best_homography_num_kp = num_keypoints_current
-                                best_frame_keypoints = frame_keypoints
+                        is_flipped = self._last_valid_is_flipped
+                        frame_keypoints = []
+
+                        if detected_kp_this_frame and current_keypoints:
+                            frame_keypoints = [
+                                {"cls_name": name, "xy": coords, "conf": 0.9}
+                                for name, coords in current_keypoints.items()
+                            ]
+                            H, is_flipped = estimate_homography_with_flip_resolution(
+                                frame_keypoints,
+                                FIELD_POINTS,
+                                min_points=3,
+                                conf_threshold=0.3
+                            )
+                            # Respaldo: intentar con keypoints acumulados (ya warpeados por GMC)
+                            if (
+                                H is None
+                                and self.field_calibrator_keypoints is not None
+                                and len(getattr(self.field_calibrator_keypoints, 'accumulated_keypoints', {})) >= 4
+                            ):
+                                acc_kps = [
+                                    {"cls_name": name, "xy": coords, "conf": 0.7}
+                                    for name, coords in self.field_calibrator_keypoints.accumulated_keypoints.items()
+                                ]
+                                H, is_flipped = estimate_homography_with_flip_resolution(
+                                    acc_kps,
+                                    FIELD_POINTS,
+                                    min_points=4,
+                                    conf_threshold=0.3
+                                )
+
+                            if H is not None:
+                                self._last_valid_homography = H
+                                self._last_valid_is_flipped = is_flipped
+                                num_keypoints_current = len(frame_keypoints)
+                                if best_homography_batch is None or num_keypoints_current > best_homography_num_kp:
+                                    best_homography_batch = H
+                                    best_homography_is_flipped = is_flipped
+                                    best_homography_num_kp = num_keypoints_current
+                                    best_frame_keypoints = frame_keypoints
+                            else:
+                                H = self._last_valid_homography
+                                is_flipped = self._last_valid_is_flipped
+                        else:
+                            # Frame intermedio: reutilizar homografía propagada por GMC
+                            H = self._last_valid_homography
+                            is_flipped = self._last_valid_is_flipped
                         
                         # Acumular posiciones en píxeles por ID (no proyectar aún)
                         for obj in tracked_objects:

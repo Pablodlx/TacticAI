@@ -9,6 +9,7 @@ los keypoints detectados por el modelo YOLO custom.
 import numpy as np
 import cv2
 from typing import Dict, Tuple, Optional, List
+from modules.camera_motion import compose_homography_with_motion, warp_points
 from modules.field_model_keypoints import FieldModel
 
 
@@ -58,6 +59,65 @@ class FieldCalibratorKeypoints:
         self.calibration_history = []
         self.max_history = 5
     
+    def apply_camera_motion(
+        self,
+        affine_2x3: np.ndarray,
+        is_scene_cut: bool = False,
+        frame_shape: Optional[Tuple[int, int]] = None,
+        translation_px: float = 0.0,
+    ) -> None:
+        """Warpea keypoints acumulados y homografía actual usando el GMC del frame."""
+        if is_scene_cut:
+            self.accumulated_keypoints.clear()
+            self.keypoint_age.clear()
+            self.calibration_history.clear()
+            self.matched_keypoints.clear()
+            self.H = None
+            self.H_inv = None
+            self.reprojection_error = None
+            return
+
+        margin = 20.0
+        to_drop = []
+        for name, (kx, ky) in list(self.accumulated_keypoints.items()):
+            warped = warp_points(np.array([kx, ky], dtype=np.float64), affine_2x3)
+            wx, wy = float(warped[0]), float(warped[1])
+            if frame_shape is not None:
+                h, w = frame_shape[:2]
+                if wx < -margin or wx > w + margin or wy < -margin or wy > h + margin:
+                    to_drop.append(name)
+                    continue
+            self.accumulated_keypoints[name] = (wx, wy)
+            if translation_px > 10.0:
+                self.keypoint_age[name] = self.keypoint_age.get(name, 0) + 5
+                if self.keypoint_age[name] > self.max_accumulated_age:
+                    to_drop.append(name)
+
+        for name in to_drop:
+            self.accumulated_keypoints.pop(name, None)
+            self.keypoint_age.pop(name, None)
+
+        if self.H is not None:
+            H_next = compose_homography_with_motion(self.H, affine_2x3)
+            if H_next is not None:
+                try:
+                    H_inv_next = np.linalg.inv(H_next)
+                    self.H = H_next
+                    self.H_inv = H_inv_next
+                except np.linalg.LinAlgError:
+                    pass
+
+        if translation_px > 5.0:
+            # En paneo activo, no mezclar matrices históricas con retraso
+            self.calibration_history.clear()
+        elif self.calibration_history:
+            warped_hist = []
+            for H_hist in self.calibration_history:
+                H_w = compose_homography_with_motion(H_hist, affine_2x3)
+                if H_w is not None:
+                    warped_hist.append(H_w)
+            self.calibration_history = warped_hist
+
     def estimate_homography(self, 
                            keypoints_img: Dict[str, Tuple[float, float]],
                            use_temporal_filtering: bool = True) -> bool:
@@ -115,8 +175,15 @@ class FieldCalibratorKeypoints:
             confidence=self.confidence
         )
         
-        if H is None:
-            # Silenciar warning, es normal cuando hay pocos keypoints
+        if H is None or not np.isfinite(H).all() or abs(H[2, 2]) < 1e-12:
+            return False
+
+        H = H / H[2, 2]
+        try:
+            if abs(np.linalg.det(H)) < 1e-12 or np.linalg.cond(H) > 1e8:
+                return False
+            H_inv = np.linalg.inv(H)
+        except np.linalg.LinAlgError:
             return False
         
         # 4. Validar calidad de la homografía
@@ -124,7 +191,6 @@ class FieldCalibratorKeypoints:
         inlier_ratio = num_inliers / len(pts_img) if len(pts_img) > 0 else 0
         
         if num_inliers < self.min_keypoints:
-            # Silenciar warning, es normal durante la fase inicial
             return False
         
         # 5. Calcular error de reproyección
@@ -136,21 +202,28 @@ class FieldCalibratorKeypoints:
         
         # 6. Actualizar estado
         self.H = H
-        self.H_inv = np.linalg.inv(H) if H is not None else None
+        self.H_inv = H_inv
         self.inliers_mask = mask
         self.matched_keypoints = matched
         self.reprojection_error = error
         
-        # 7. Filtrado temporal (suavizar cambios bruscos)
+        # 7. Filtrado temporal (suavizar cambios bruscos con normalización H[2,2]=1)
         if use_temporal_filtering:
             self.calibration_history.append(H.copy())
             if len(self.calibration_history) > self.max_history:
                 self.calibration_history.pop(0)
             
-            # Promediar matrices de homografía recientes
             if len(self.calibration_history) >= 2:
-                self.H = np.mean(self.calibration_history, axis=0)
-                self.H_inv = np.linalg.inv(self.H)
+                H_avg = np.mean(self.calibration_history, axis=0)
+                if np.isfinite(H_avg).all() and abs(H_avg[2, 2]) >= 1e-12:
+                    H_avg = H_avg / H_avg[2, 2]
+                    try:
+                        if np.linalg.cond(H_avg) <= 1e8:
+                            H_avg_inv = np.linalg.inv(H_avg)
+                            self.H = H_avg
+                            self.H_inv = H_avg_inv
+                    except np.linalg.LinAlgError:
+                        pass
         
         # Log de éxito (solo si es la primera vez o cada 100 calibraciones)
         if not hasattr(self, '_calibration_count'):

@@ -38,7 +38,12 @@ class AnalysisConfig:
     preloaded_model: Optional[Any] = None
     device: str = "cuda"
     conf_threshold: float = 0.3
+    low_conf_threshold: float = 0.15
     imgsz: int = 640
+    use_half: Optional[bool] = None
+    auto_imgsz: bool = True
+    enable_gmc: bool = True
+    use_reid_backbone: bool = True
     # Detector dedicado de balón (entrenado con scripts/train_ball_detector.py).
     # Si el archivo existe, se usa como fuente adicional de candidatos de balón
     # a mayor resolución. None o inexistente → solo el modelo principal.
@@ -165,7 +170,12 @@ def run_match_analysis(
                 preloaded_model=config.preloaded_model,
                 device=config.device,
                 conf_threshold=config.conf_threshold,
+                low_conf_threshold=config.low_conf_threshold,
                 imgsz=config.imgsz,
+                use_half=config.use_half,
+                auto_imgsz=config.auto_imgsz,
+                enable_gmc=config.enable_gmc,
+                use_reid_backbone=config.use_reid_backbone,
                 ball_model_path=config.ball_model_path,
                 ball_imgsz=config.ball_imgsz,
                 ball_frame_stride=config.ball_frame_stride,

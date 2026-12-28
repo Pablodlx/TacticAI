@@ -68,13 +68,13 @@ class TeamClassifierV2:
         use_L_channel: bool = True,
         L_weight: float = 0.5,
         
-        # Track-based sampling
+        # Track-based sampling (relajados para planos abiertos / Veo / iPad)
         min_track_samples: int = 3,
         max_track_feature_history: int = 20,
-        min_bbox_area_frac: float = 0.001,
-        min_bbox_width: int = 15,
-        min_bbox_height: int = 30,
-        min_roi_size: int = 12,
+        min_bbox_area_frac: float = 0.00015,
+        min_bbox_width: int = 8,
+        min_bbox_height: int = 18,
+        min_roi_size: int = 6,
         
         # Performance throttling
         update_every_n: int = 5,
@@ -212,13 +212,18 @@ class TeamClassifierV2:
         x1, y1, x2, y2 = bbox
         w = x2 - x1
         h = y2 - y1
+
+        h_img, w_img = image.shape[:2]
+        res_scale = float(np.clip(min(h_img, w_img) / 1080.0, 0.5, 2.0))
+        eff_min_w = max(6, int(round(self.min_bbox_width * res_scale)))
+        eff_min_h = max(12, int(round(self.min_bbox_height * res_scale)))
         
-        # Check minimum size
-        if w < self.min_bbox_width or h < self.min_bbox_height:
+        # Check minimum size (escalado a la resolución del frame)
+        if w < eff_min_w or h < eff_min_h:
             return None
         
         # Check minimum area
-        frame_area = image.shape[0] * image.shape[1]
+        frame_area = h_img * w_img
         bbox_area = w * h
         if bbox_area < self.min_bbox_area_frac * frame_area:
             return None
@@ -230,10 +235,10 @@ class TeamClassifierV2:
         right = int(x1 + w * self.roi_right_frac)
         
         # Clip to image bounds
-        top = max(0, min(top, image.shape[0] - 1))
-        bottom = max(top + 1, min(bottom, image.shape[0]))
-        left = max(0, min(left, image.shape[1] - 1))
-        right = max(left + 1, min(right, image.shape[1]))
+        top = max(0, min(top, h_img - 1))
+        bottom = max(top + 1, min(bottom, h_img))
+        left = max(0, min(left, w_img - 1))
+        right = max(left + 1, min(right, w_img))
         
         roi = image[top:bottom, left:right].copy()
         
@@ -245,6 +250,10 @@ class TeamClassifierV2:
             return None
             
         return roi
+
+    def _effective_min_cloth(self, roi_shape: Tuple[int, ...]) -> int:
+        """Mínimo adaptativo de píxeles de tela según el tamaño del ROI."""
+        return min(self.min_cloth_pixels, max(12, int(roi_shape[0] * roi_shape[1] * 0.15)))
     
     def _create_non_green_mask(self, roi_bgr: np.ndarray) -> Tuple[np.ndarray, float]:
         """
@@ -290,22 +299,12 @@ class TeamClassifierV2:
         
         Esta función resuelve el problema de dorsales de cualquier color (azul, amarillo, blanco)
         al detectar bordes fuertes (números/texto) independientemente de su color.
-        
-        Args:
-            roi_bgr: ROI en BGR
-            
-        Returns:
-            (mask_non_green, mask_edges, mask_cloth, used_mask)
-            mask_non_green: máscara anti-verde (255=no-verde)
-            mask_edges: máscara de bordes detectados (255=borde)
-            mask_cloth: máscara de tela (no-verde AND no-bordes)
-            used_mask: máscara final usada (cloth o fallback a non_green)
+        También incluye un fallback al núcleo del pecho para equipaciones verdes.
         """
         # Step 1: Anti-green mask
         mask_non_green, _ = self._create_non_green_mask(roi_bgr)
         
         # Step 2: Detect edges (jersey numbers/text regardless of color)
-        # Convert to grayscale
         roi_gray = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2GRAY)
         
         # Use Laplacian for edge detection (detects high-frequency details like text)
@@ -323,29 +322,33 @@ class TeamClassifierV2:
         # Step 3: Combine masks - cloth = non_green AND NOT edges
         mask_cloth = cv2.bitwise_and(mask_non_green, cv2.bitwise_not(mask_edges))
         
-        # Step 4: Check if we have enough cloth pixels
+        # Step 4: Check if we have enough cloth pixels (adaptativo al tamaño del ROI)
+        eff_min = self._effective_min_cloth(roi_bgr.shape)
         cloth_pixels = np.count_nonzero(mask_cloth)
         
-        if cloth_pixels < self.min_cloth_pixels:
-            # Fallback: use non-green mask (better than nothing)
+        if cloth_pixels >= eff_min:
+            used_mask = mask_cloth
+        elif np.count_nonzero(mask_non_green) >= eff_min:
             used_mask = mask_non_green
         else:
-            # Use cloth mask (best option)
-            used_mask = mask_cloth
+            # Fallback para equipaciones verdes: usar el núcleo central del pecho
+            rh, rw = roi_bgr.shape[:2]
+            cy0, cy1 = int(rh * 0.25), max(int(rh * 0.25) + 1, int(rh * 0.75))
+            cx0, cx1 = int(rw * 0.25), max(int(rw * 0.25) + 1, int(rw * 0.75))
+            core_mask = np.zeros((rh, rw), dtype=np.uint8)
+            core_mask[cy0:cy1, cx0:cx1] = 255
+            core_clean = cv2.bitwise_and(core_mask, cv2.bitwise_not(mask_edges))
+            if np.count_nonzero(core_clean) >= max(8, eff_min // 2):
+                used_mask = core_clean
+            else:
+                used_mask = core_mask
         
         return mask_non_green, mask_edges, mask_cloth, used_mask
     
     def _extract_lab_features(self, roi_bgr: np.ndarray, mask: np.ndarray) -> Optional[np.ndarray]:
         """
-        Extrae features LAB (a*, b*) de píxeles enmascarados.
-        
-        Args:
-            roi_bgr: ROI en BGR
-            mask: Máscara binaria (255=válido)
-            
-        Returns:
-            Feature vector: [a_median, b_median] o [L_median*weight, a_median, b_median]
-            None si no hay píxeles válidos
+        Extrae features LAB (a*, b*) de píxeles enmascarados, filtrando
+        sombras extremas y brillos quemados habituales en grabaciones amateur.
         """
         # Convert to LAB
         roi_lab = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2LAB)
@@ -355,6 +358,11 @@ class TeamClassifierV2:
         
         if len(masked_pixels) == 0:
             return None
+
+        # Excluir sombras muy oscuras / sobreexposición (contraluz de iPad)
+        valid_l = masked_pixels[(masked_pixels[:, 0] >= 15) & (masked_pixels[:, 0] <= 245)]
+        if len(valid_l) >= 12:
+            masked_pixels = valid_l
         
         # Compute median of each channel
         L_median = np.median(masked_pixels[:, 0])
@@ -362,10 +370,8 @@ class TeamClassifierV2:
         b_median = np.median(masked_pixels[:, 2])
         
         if self.use_L_channel:
-            # Include L with weight
             feature = np.array([L_median * self.L_weight, a_median, b_median], dtype=np.float32)
         else:
-            # Only a*, b*
             feature = np.array([a_median, b_median], dtype=np.float32)
         
         return feature
@@ -465,15 +471,33 @@ class TeamClassifierV2:
         _, labels, centers = cv2.kmeans(
             X, 2, None, criteria, 10, cv2.KMEANS_PP_CENTERS
         )
-        
+
+        # Ordenar centroides de forma determinista por (a*, b*, L*) para evitar
+        # inversiones arbitrarias entre team 0 y team 1 entre ejecuciones.
+        order = sorted(
+            range(len(centers)),
+            key=lambda idx: (
+                float(centers[idx][-2]),
+                float(centers[idx][-1]),
+                float(centers[idx][0]),
+            ),
+        )
+        centers = centers[order]
         self.cluster_centers = centers
-        
-        # Map clusters to teams (arbitrarily assign 0 and 1)
-        # Strategy: assign cluster 0 -> team 0, cluster 1 -> team 1
-        # (Could use heuristic like "cluster with lower a* = team 0" but keep it simple)
         self.cluster_to_team = {0: 0, 1: 1}
-        
         self.kmeans_initialized = True
+
+        # Backfill inmediato de todos los tracks ya observados antes del init
+        for tid, f_deque in self.track_features.items():
+            if len(f_deque) == 0:
+                continue
+            med_feat = np.median(np.array(list(f_deque), dtype=np.float32), axis=0)
+            assigned = self._assign_team_to_feature(med_feat)
+            if assigned >= 0:
+                votes_to_add = min(len(f_deque), self.vote_history)
+                for _ in range(votes_to_add):
+                    self.track_votes[tid].append(assigned)
+                self.track_team[tid] = assigned
         
         # Log initialization
         print(f"[TeamClassifierV2] KMeans inicializado con {len(track_features_list)} tracks "
@@ -539,10 +563,10 @@ class TeamClassifierV2:
             self.track_team[track_id] = -1
             return
         
-        # Throttling: only update color every N frames per track
+        # Throttling solo en tracks ya confirmados: los nuevos se clasifican
+        # desde sus primeros frames en lugar de esperar update_every_n * vote_history.
         self.track_frame_count[track_id] += 1
-        if self.track_frame_count[track_id] % self.update_every_n != 0:
-            # Skip color update this frame
+        if track_id in self.track_team and self.track_frame_count[track_id] % self.update_every_n != 0:
             return
         
         # Extract torso ROI
@@ -551,13 +575,13 @@ class TeamClassifierV2:
             # Skip: bbox too small or ROI too small (distant player)
             return
         
-        # Build cloth mask (anti-green + anti-text/edges)
+        # Build cloth mask (anti-green + anti-text/edges + fallback verde)
         mask_non_green, mask_edges, mask_cloth, used_mask = self._build_cloth_mask(roi_bgr)
         
-        # Check if we have enough valid pixels
+        # Check if we have enough valid pixels (adaptativo al ROI)
+        eff_min = self._effective_min_cloth(roi_bgr.shape)
         valid_pixels = np.count_nonzero(used_mask)
-        if valid_pixels < self.min_cloth_pixels:
-            # Not enough cloth pixels after removing green and edges
+        if valid_pixels < eff_min:
             if self.save_debug_rois:
                 self._save_debug_roi(track_id, roi_bgr, mask_non_green, mask_edges, 
                                     mask_cloth, used_mask, None, 

@@ -61,6 +61,14 @@ class BallKalman:
         self.x = self.x + K @ y
         self.P = (np.eye(4) - K @ H) @ self.P
 
+    def apply_camera_motion(self, affine_2x3: np.ndarray) -> None:
+        """Compensa el movimiento global de cámara (traslación, rotación y escala)."""
+        M = np.asarray(affine_2x3, dtype=np.float64)
+        R = M[:, :2]
+        t = M[:, 2]
+        self.x[:2] = R @ self.x[:2] + t
+        self.x[2:4] = R @ self.x[2:4]
+
     @property
     def position(self) -> np.ndarray:
         return self.x[:2].copy()
@@ -151,13 +159,23 @@ class BallTracker:
         self.hypotheses = []
         self.last_frame_idx = None
 
-    def _is_plausible(self, bbox: np.ndarray) -> bool:
+    @staticmethod
+    def _resolution_scale(frame_shape: Optional[Tuple[int, int]]) -> float:
+        """Factor de escala respecto a 1080p (1.0 si no se indica forma del frame)."""
+        if frame_shape is None:
+            return 1.0
+        h, w = frame_shape[:2]
+        return float(np.clip(np.hypot(w, h) / np.hypot(1920.0, 1080.0), 0.35, 3.0))
+
+    def _is_plausible(self, bbox: np.ndarray, scale: float = 1.0) -> bool:
         w = float(bbox[2] - bbox[0])
         h = float(bbox[3] - bbox[1])
         if w <= 0 or h <= 0:
             return False
         area = w * h
-        if not (self.min_area_px <= area <= self.max_area_px):
+        min_area = self.min_area_px if scale == 1.0 else max(9.0, self.min_area_px * (scale ** 2))
+        max_area = self.max_area_px * (scale ** 2)
+        if not (min_area <= area <= max_area):
             return False
         aspect = max(w / h, h / w)
         return aspect <= self.max_aspect_ratio
@@ -170,6 +188,9 @@ class BallTracker:
         self,
         candidates: List[BallCandidate],
         frame_idx: int,
+        frame_shape: Optional[Tuple[int, int]] = None,
+        camera_affine: Optional[np.ndarray] = None,
+        is_scene_cut: bool = False,
     ) -> Optional[Tuple[np.ndarray, float, bool]]:
         """
         Procesa los candidatos a balón de un frame.
@@ -177,6 +198,9 @@ class BallTracker:
         Args:
             candidates: lista de (bbox_xyxy, confianza) de la clase 'ball'.
             frame_idx: índice del frame (para dt en huecos).
+            frame_shape: (H, W) del frame para escalar umbrales respecto a 1080p.
+            camera_affine: matriz afín 2x3 (prev → curr) para compensar paneos.
+            is_scene_cut: si True, reinicia las hipótesis por corte de escena.
 
         Returns:
             (bbox, confianza, is_predicted) o None si no hay balón fiable.
@@ -188,8 +212,18 @@ class BallTracker:
             dt = max(1.0, float(frame_idx - self.last_frame_idx))
         self.last_frame_idx = frame_idx
 
-        # Predicción de todas las hipótesis vivas
+        if is_scene_cut:
+            self.hypotheses = []
+
+        scale = self._resolution_scale(frame_shape)
+        gate_base = self.gate_base_px * scale
+        gate_growth = self.gate_growth_px * scale
+        merge_dist = 15.0 * scale
+
+        # Compensar movimiento de cámara y predecir hipótesis vivas
         for hyp in self.hypotheses:
+            if camera_affine is not None:
+                hyp.kalman.apply_camera_motion(camera_affine)
             hyp.predicted_pos = hyp.kalman.predict(dt)
 
         # 1) Filtro geométrico y de confianza
@@ -198,7 +232,7 @@ class BallTracker:
             if conf < self.min_confidence:
                 continue
             bbox = np.asarray(bbox, dtype=np.float64)
-            if not self._is_plausible(bbox):
+            if not self._is_plausible(bbox, scale=scale):
                 self.stats['rejected_geometry'] += 1
                 continue
             valid.append((bbox, float(conf)))
@@ -207,7 +241,7 @@ class BallTracker:
         unassigned = list(range(len(valid)))
         self.hypotheses.sort(key=lambda h: h.score, reverse=True)
         for hyp in self.hypotheses:
-            gate = self.gate_base_px + self.gate_growth_px * hyp.missed
+            gate = gate_base + gate_growth * hyp.missed
             best_j, best_dist = None, np.inf
             for j in unassigned:
                 dist = float(np.linalg.norm(self._center(valid[j][0]) - hyp.predicted_pos))
@@ -221,8 +255,9 @@ class BallTracker:
                 hyp.age += 1
                 hyp.last_size = (float(bbox[2] - bbox[0]), float(bbox[3] - bbox[1]))
                 hyp.last_conf = conf
-                # Score: confianza + bonus por moverse como un balón
-                motion = self.motion_bonus_weight * min(hyp.kalman.speed, self.motion_speed_cap)
+                # Score: confianza + bonus por moverse como un balón (normalizado por escala)
+                eff_speed = hyp.kalman.speed / scale if scale > 0 else hyp.kalman.speed
+                motion = self.motion_bonus_weight * min(eff_speed, self.motion_speed_cap)
                 hyp.score = self.score_decay * hyp.score + conf + motion
             else:
                 hyp.missed += int(dt)
@@ -249,7 +284,7 @@ class BallTracker:
         self.hypotheses.sort(key=lambda h: h.score, reverse=True)
         merged: List[_Hypothesis] = []
         for hyp in self.hypotheses:
-            if any(np.linalg.norm(hyp.kalman.position - m.kalman.position) < 15.0
+            if any(np.linalg.norm(hyp.kalman.position - m.kalman.position) < merge_dist
                    for m in merged):
                 continue  # duplicada de una hipótesis mejor
             merged.append(hyp)

@@ -83,6 +83,8 @@ class LocalFileSource(VideoSource):
     
     def get_metadata(self) -> VideoMetadata:
         fps = self.cap.get(cv2.CAP_PROP_FPS)
+        if not fps or np.isnan(fps) or fps <= 0 or fps > 240:
+            fps = 30.0
         width = int(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH))
         height = int(self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
         total_frames = int(self.cap.get(cv2.CAP_PROP_FRAME_COUNT))

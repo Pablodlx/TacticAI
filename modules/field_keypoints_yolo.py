@@ -72,9 +72,11 @@ class FieldKeypointsYOLO:
         
         # Cargar modelo
         try:
+            import torch
+            self.use_half = str(device).startswith("cuda") and torch.cuda.is_available()
             self.model = YOLO(model_path)
             self.model.to(device)
-            print(f"✓ Modelo de keypoints cargado: {model_path}")
+            print(f"✓ Modelo de keypoints cargado: {model_path} (fp16={self.use_half})")
             
             # Verificar clases del modelo
             if hasattr(self.model, 'names'):
@@ -101,8 +103,14 @@ class FieldKeypointsYOLO:
         
         try:
             # Inferencia (imgsz debe coincidir con el de entrenamiento)
-            results = self.model(frame, conf=self.confidence_threshold,
-                                 imgsz=self.imgsz, verbose=False)
+            predict_kwargs = {
+                "conf": self.confidence_threshold,
+                "imgsz": self.imgsz,
+                "verbose": False,
+            }
+            if getattr(self, "use_half", False):
+                predict_kwargs["half"] = True
+            results = self.model(frame, **predict_kwargs)
             
             # Procesar detecciones: primero recolectar todas, luego validar.
             candidates = []  # (name, x, y, conf)
@@ -166,8 +174,9 @@ class FieldKeypointsYOLO:
             esperado para una línea que cruza el parche y el punto no cae
             sobre una línea amarilla.
         """
-        half = self.white_line_patch_size // 2
         h, w = frame.shape[:2]
+        scale = max(1.0, min(h, w) / 1080.0)
+        half = int(round((self.white_line_patch_size * scale) // 2))
         x0, x1 = int(x) - half, int(x) + half + 1
         y0, y1 = int(y) - half, int(y) + half + 1
 
